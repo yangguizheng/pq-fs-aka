@@ -1,0 +1,151 @@
+theory K1_fixed_PQ_FS_AKA
+/*
+  Minimal interactive model of OUR fixed scheme PQ-FS-AKA (fully post-quantum).
+    - Authentication: KEM implicit auth on LONG-TERM PQ keys + key confirmation
+      (MAC under a SEPARATE confirmation key kc, domain-separated from SK).
+      (no ECC, no PQ signatures)
+    - Forward secrecy: an EPHEMERAL KEM keypair (esk erased after session).
+    Domain-separated derivation (transcript-bound, matching Algorithm in the paper):
+      SK = H( 'sess' || Ka || Kb || Keph || tr )   -- application/session key (Test target)
+      kc = H( 'conf' || Ka || Kb || Keph || tr )   -- confirmation key (keys the MACs)
+      Ka   : I encapsulates to R's long-term pk   (implicitly authenticates R)
+      Kb   : R encapsulates to I's long-term pk   (implicitly authenticates I)
+      Keph : R encapsulates to I's EPHEMERAL pk   (provides forward secrecy)
+    SK never keys a public value, so the ROR Test key is independent of the transcript.
+
+  Threat model identical to baseline: adversary controls the network and may
+  reveal LONG-TERM keys (before or after the session). Ephemeral esk is erased
+  (never revealed), as the scheme requires.
+
+*/
+begin
+
+functions: kempk/1, kemenc/3, kemdec/2, h/1, mac/2
+equations: kemdec(kemenc(kempk(sk), m, r), sk) = m
+
+restriction Equality:
+  "All x y #i. Eq(x,y)@i ==> x = y"
+
+rule Register_Ltk:
+    [ Fr(~sk) ]
+  --[ RegLtk($A) ]->
+    [ !Ltk($A, ~sk), !Pk($A, kempk(~sk)), Out(kempk(~sk)) ]
+
+rule Reveal_Ltk:
+    [ !Ltk($A, ~sk) ]
+  --[ RevLtk($A) ]->
+    [ Out(~sk) ]
+
+// ---- I step 1: send ephemeral pk + long-term encapsulation to R ----
+rule I_1:
+    let epk = kempk(~esk)
+        ctA = kemenc(pkR, ~Ka, ~rA)
+    in
+    [ !Ltk($I, ~skI), !Pk($R, pkR)
+    , Fr(~esk), Fr(~Ka), Fr(~rA), Fr(~tid) ]
+  --[ I1($I, $R, ~tid) ]->
+    [ StI1($I, $R, ~tid, ~skI, ~esk, ~Ka, epk, ctA)
+    , Out(<$I, $R, epk, ctA>) ]
+
+// ---- R step 1: derive SK, confirm with MAC ----
+rule R_1:
+    let Ka  = kemdec(ctA, ~skR)
+        ctB = kemenc(pkI, ~Kb, ~rB)
+        ctE = kemenc(epk, ~Keph, ~rE)
+        trans = <$I, $R, epk, ctA, ctB, ctE>
+        SK  = h(<'sess', Ka, ~Kb, ~Keph, trans>)
+        kc  = h(<'conf', Ka, ~Kb, ~Keph, trans>)
+        tagR  = mac(kc, <'R', trans>)
+    in
+    [ !Ltk($R, ~skR), !Pk($I, pkI)
+    , In(<$I, $R, epk, ctA>)
+    , Fr(~Kb), Fr(~Keph), Fr(~rB), Fr(~rE) ]
+  --[ R_running($R, $I, SK) ]->
+    [ StR1($R, $I, ~skR, SK, kc, trans)
+    , Out(<ctB, ctE, tagR>) ]
+
+// ---- I step 2: derive SK, verify R's MAC (auth R), confirm ----
+rule I_2:
+    let Kb   = kemdec(ctB, ~skI)
+        Keph = kemdec(ctE, ~esk)
+        trans = <$I, $R, epk, ctA, ctB, ctE>
+        SK   = h(<'sess', ~Ka, Kb, Keph, trans>)
+        kc   = h(<'conf', ~Ka, Kb, Keph, trans>)
+        tagI  = mac(kc, <'I', trans>)
+    in
+    [ StI1($I, $R, ~tid, ~skI, ~esk, ~Ka, epk, ctA)
+    , In(<ctB, ctE, tagR>) ]
+  --[ Eq(tagR, mac(kc, <'R', trans>))
+    , I_commit($I, $R, SK), I_accept($I, $R, ~tid, SK), SessKey($I, $R, SK) ]->
+    [ Out(tagI) ]
+
+// ---- R step 2: verify I's MAC (auth I) ----
+rule R_2:
+    [ StR1($R, $I, ~skR, SK, kc, trans)
+    , In(mac(kc, <'I', trans>)) ]
+  --[ R_commit($R, $I, SK) ]->
+    [ ]
+
+lemma exec:
+  exists-trace
+  "Ex I R sk #c1 #c2.
+       I_commit(I,R,sk)@c1 & R_commit(R,I,sk)@c2
+     & not (Ex #r. RevLtk(I)@r) & not (Ex #r2. RevLtk(R)@r2)"
+
+// SK secret when no long-term key is ever revealed.
+lemma secrecy:
+  all-traces
+  "All I R sk #i.
+       ( SessKey(I,R,sk)@i
+       & not (Ex #r. RevLtk(I)@r) & not (Ex #r2. RevLtk(R)@r2) )
+     ==> not (Ex #j. K(sk)@j)"
+
+// POST-QUANTUM PERFECT FORWARD SECRECY:
+// long-term reveals only AFTER accept -> SK stays secret.  Expected TRUE.
+lemma pfs_fs:
+  all-traces
+  "All I R tid sk #i.
+       ( I_accept(I,R,tid,sk)@i
+       & (All #r. RevLtk(I)@r ==> i < r)
+       & (All #r2. RevLtk(R)@r2 ==> i < r2) )
+     ==> not (Ex #j. K(sk)@j)"
+
+// Mutual authentication (injective agreement) when no in-session long-term reveal.
+lemma auth_injective:
+  all-traces
+  "All I R sk #c.
+       ( I_commit(I,R,sk)@c
+       & (All #r. RevLtk(R)@r ==> c < r)
+       & (All #r2. RevLtk(I)@r2 ==> c < r2) )
+     ==> ( (Ex #t. R_running(R,I,sk)@t & t < c)
+         & not (Ex #c2. I_commit(I,R,sk)@c2 & not(#c=#c2)) )"
+
+// Mutual authentication, RESPONDER side: when R accepts (verifies I's confirmation
+// tag), a unique matching run of the honest I with the same SK exists before it.
+// Together with auth_injective this gives injective agreement in BOTH directions.
+lemma auth_injective_R:
+  all-traces
+  "All R I sk #c.
+       ( R_commit(R,I,sk)@c
+       & (All #r. RevLtk(I)@r ==> c < r)
+       & (All #r2. RevLtk(R)@r2 ==> c < r2) )
+     ==> ( (Ex #t. I_commit(I,R,sk)@t & t < c)
+         & not (Ex #c2. R_commit(R,I,sk)@c2 & not(#c=#c2)) )"
+
+// KCI resistance: even if I's OWN long-term key is compromised, as long as R's
+// is not revealed before the commit, I is guaranteed to talk to the honest R.
+lemma kci:
+  all-traces
+  "All I R sk #c.
+       ( I_commit(I,R,sk)@c
+       & (All #r. RevLtk(R)@r ==> c < r) )
+     ==> (Ex #t. R_running(R,I,sk)@t & t < c)"
+
+// Session-key uniqueness (no unknown-key-share / key replay across sessions).
+lemma sk_unique:
+  all-traces
+  "All I1 R1 t1 I2 R2 t2 sk #i #j.
+       ( I_accept(I1,R1,t1,sk)@i & I_accept(I2,R2,t2,sk)@j )
+     ==> #i = #j"
+
+end
